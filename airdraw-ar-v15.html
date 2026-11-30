@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#080b12">
+<title>AirDraw AR — Version 15 Experimental</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#080b12;font-family:system-ui,-apple-system,sans-serif}
+#stage{position:fixed;inset:0;overflow:hidden;background:#000}
+#cameraCanvas,#threeLayer{position:absolute;inset:0;width:100%;height:100%}
+#cameraCanvas{display:block;object-fit:cover}
+#threeLayer{pointer-events:none}
+#threeLayer canvas{display:block;width:100%;height:100%}
+.overlay{position:fixed;inset:0;z-index:20;color:#fff;pointer-events:none}
+.top{position:absolute;top:max(14px,env(safe-area-inset-top));left:14px;right:14px;display:flex;justify-content:space-between;gap:10px}
+.pill{padding:9px 13px;border-radius:14px;background:rgba(12,17,28,.78);border:1px solid #ffffff2b;backdrop-filter:blur(12px);font-size:13px}
+.brand{font-weight:800;letter-spacing:.05em;white-space:nowrap}
+.status{text-align:right;max-width:70%}
+.reticle{position:absolute;left:50%;top:50%;width:22px;height:22px;transform:translate(-50%,-50%);border:1.5px solid #fffc;border-radius:50%}
+.reticle:before,.reticle:after{content:"";position:absolute;background:#fffc}
+.reticle:before{width:1px;height:34px;left:9px;top:-7px}
+.reticle:after{height:1px;width:34px;top:9px;left:-7px}
+.controls{position:absolute;left:14px;right:14px;bottom:max(22px,env(safe-area-inset-bottom));display:flex;justify-content:center;gap:10px;pointer-events:auto}
+button{border:0;color:#fff;font:inherit;font-weight:750;border-radius:16px;padding:14px 19px;min-height:54px;box-shadow:0 8px 24px #0005;touch-action:none;-webkit-tap-highlight-color:transparent}
+#start{background:#2563eb;min-width:190px}
+#draw{background:#16a36a;min-width:145px;display:none;user-select:none;-webkit-user-select:none;touch-action:none;-webkit-touch-callout:none}
+#draw.active{background:#08764a;transform:scale(.98)}
+#clear{background:#172033e8;border:1px solid #ffffff38;display:none}
+.hint{position:absolute;bottom:calc(max(90px,env(safe-area-inset-bottom)) + 12px);left:16px;right:16px;text-align:center;color:#fffd;font-size:12px;text-shadow:0 1px 4px #000;line-height:1.4}
+body.in-ar #start{display:none}
+body.in-ar #draw,body.in-ar #clear{display:inline-block}
+#loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:28px;text-align:center;background:rgba(0,0,0,.55);font-size:14px;line-height:1.5}
+body.in-ar #loading{display:none}
+@media(max-width:380px){.controls{gap:7px}button{padding:13px 14px}#draw{min-width:125px}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="cameraCanvas"></canvas>
+  <div id="threeLayer"></div>
+</div>
+<div class="overlay" id="overlay">
+  <div class="top">
+    <div class="pill brand">AIR DRAW <span style="opacity:.65">V15 TEST</span></div>
+    <div class="pill status" id="status">Ready to start</div>
+  </div>
+  <div class="reticle"></div>
+  <div class="hint" id="hint">Experimental cross-platform tracking. Point at a detailed area and move slowly.</div>
+  <div class="controls">
+    <button id="start">START EXPERIENCE</button>
+    <button id="draw">HOLD TO DRAW</button>
+    <button id="clear">CLEAR</button>
+  </div>
+  <div id="loading">Version 15 uses experimental camera-based visual tracking.<br>Allow camera and motion access when prompted.</div>
+</div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.132.2/build/three.module.js';
+import { ArgusAR } from 'https://wangzhewei1027.github.io/ArgusAR/examples/public/assets/argus_ar.js?v=b8';
+import { ArgusARConnectorTHREE } from 'https://wangzhewei1027.github.io/ArgusAR/examples/public/assets/argus_ar_three.js';
+import { Camera, resize2cover, onFrame } from 'https://wangzhewei1027.github.io/ArgusAR/examples/public/assets/utils.js';
+import { IMUScaleEstimator } from 'https://wangzhewei1027.github.io/ArgusAR/examples/public/assets/scale_estimator.js';
+
+(() => {
+  const stage = document.querySelector('#stage');
+  const bgCanvas = document.querySelector('#cameraCanvas');
+  const threeLayer = document.querySelector('#threeLayer');
+  const statusEl = document.querySelector('#status');
+  const hintEl = document.querySelector('#hint');
+  const loadingEl = document.querySelector('#loading');
+  const startBtn = document.querySelector('#start');
+  const drawBtn = document.querySelector('#draw');
+  const clearBtn = document.querySelector('#clear');
+
+  const BRUSH_METERS = 0.35;
+  const DOT_RADIUS_METERS = 0.012;
+  const SPACING_METERS = 0.008;
+  const FALLBACK_BRUSH_UNITS = 0.4;
+  const FALLBACK_RADIUS_UNITS = 0.014;
+  const FALLBACK_SPACING_UNITS = 0.009;
+  const MAX_DOTS = 15000;
+
+  let media = null;
+  let video = null;
+  let argus = null;
+  let scaleEstimator = null;
+  let renderer = null;
+  let scene = null;
+  let camera = null;
+  let trackingReady = false;
+  let drawing = false;
+  let lastBrushPoint = null;
+  let activeBrushDistance = FALLBACK_BRUSH_UNITS;
+  let activeDotRadius = FALLBACK_RADIUS_UNITS;
+  let activeSpacing = FALLBACK_SPACING_UNITS;
+  let metersPerUnit = null;
+  let scaleConfidence = 0;
+  let frameCount = 0;
+  let dotCount = 0;
+  let filterReady = false;
+  let motionListenerInstalled = false;
+  let lastStatus = '';
+
+  const dots = [];
+  const forward = new THREE.Vector3(0, 0, -1);
+  const targetPosition = new THREE.Vector3();
+  const targetQuaternion = new THREE.Quaternion();
+  const smoothPosition = new THREE.Vector3();
+  const smoothQuaternion = new THREE.Quaternion();
+  const dotGeometry = new THREE.SphereGeometry(1, 12, 10);
+  const dotMaterial = new THREE.MeshBasicMaterial({
+    color: 0x27e0a1,
+    side: THREE.DoubleSide,
+    depthTest: true,
+    depthWrite: true
+  });
+
+  function say(message) {
+    if (message !== lastStatus) {
+      statusEl.textContent = message;
+      lastStatus = message;
+    }
+  }
+
+  function requestMotionPermission() {
+    return new Promise(async resolve => {
+      try {
+        if (typeof DeviceMotionEvent !== 'undefined' &&
+            typeof DeviceMotionEvent.requestPermission === 'function') {
+          const result = await DeviceMotionEvent.requestPermission();
+          resolve(result === 'granted');
+        } else {
+          resolve(typeof DeviceMotionEvent !== 'undefined');
+        }
+      } catch (error) {
+        console.warn('Motion permission unavailable:', error);
+        resolve(false);
+      }
+    });
+  }
+
+  function installMotionListener() {
+    if (motionListenerInstalled) return;
+    motionListenerInstalled = true;
+    window.addEventListener('devicemotion', event => {
+      const a = event.accelerationIncludingGravity;
+      if (a && a.x !== null && a.y !== null && a.z !== null && scaleEstimator) {
+        scaleEstimator.feedIMU(performance.now(), a.x, a.y, a.z);
+      }
+    }, { passive: true });
+  }
+
+  function makeThreeScene(width, height) {
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    renderer.setClearColor(0x000000, 0);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(width, height);
+    threeLayer.appendChild(renderer.domElement);
+
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(65, width / height, 0.01, 1000);
+    camera.rotation.reorder('YXZ');
+    camera.updateProjectionMatrix();
+
+    scene.add(new THREE.AmbientLight(0x808080));
+    scene.add(new THREE.HemisphereLight(0x404040, 0xf0f0f0, 1));
+    scene.add(camera);
+
+    const render = () => {
+      requestAnimationFrame(render);
+      if (renderer && scene && camera) renderer.render(scene, camera);
+    };
+    render();
+  }
+
+  function updateCameraPose(pose) {
+    const applyPose = ArgusARConnectorTHREE.Initialize(THREE);
+    applyPose(pose, targetQuaternion, targetPosition);
+
+    if (!filterReady) {
+      smoothPosition.copy(targetPosition);
+      smoothQuaternion.copy(targetQuaternion);
+      filterReady = true;
+    } else {
+      const movement = smoothPosition.distanceTo(targetPosition);
+      const positionAlpha = Math.min(1, 0.28 + movement * 6);
+      const rotationAlpha = Math.min(1, 0.32 + 8 * Math.abs(1 - smoothQuaternion.dot(targetQuaternion)) * 20);
+      smoothPosition.lerp(targetPosition, positionAlpha);
+      smoothQuaternion.slerp(targetQuaternion, rotationAlpha);
+    }
+
+    camera.position.copy(smoothPosition);
+    camera.quaternion.copy(smoothQuaternion);
+    camera.updateMatrixWorld(true);
+  }
+
+  function updateScaleEstimate() {
+    if (!scaleEstimator || frameCount % 30 !== 0) return;
+    try {
+      const estimate = scaleEstimator.estimate();
+      if (estimate && estimate.confidence > 0.5 &&
+          Number.isFinite(estimate.metersPerUnit) &&
+          estimate.metersPerUnit > 0.0001 &&
+          estimate.metersPerUnit < 1000) {
+        metersPerUnit = estimate.metersPerUnit;
+        scaleConfidence = estimate.confidence;
+      }
+    } catch (error) {
+      console.warn('Scale estimate not ready:', error);
+    }
+  }
+
+  function addSphere(position) {
+    const sphere = new THREE.Mesh(dotGeometry, dotMaterial);
+    sphere.position.copy(position);
+    sphere.scale.setScalar(activeDotRadius);
+    sphere.frustumCulled = false;
+    scene.add(sphere);
+    dots.push(sphere);
+    dotCount++;
+  }
+
+  function addInterpolatedSpheres(currentPoint) {
+    if (!lastBrushPoint) {
+      addSphere(currentPoint);
+      lastBrushPoint = currentPoint.clone();
+      return;
+    }
+
+    const distance = lastBrushPoint.distanceTo(currentPoint);
+    if (distance < activeSpacing) return;
+
+    // Interpolate between camera samples so quick hand movement does not
+    // leave large gaps between the small, overlapping brush spheres.
+    const steps = Math.min(120, Math.ceil(distance / activeSpacing));
+    const point = new THREE.Vector3();
+
+    for (let i = 1; i <= steps; i++) {
+      point.lerpVectors(lastBrushPoint, currentPoint, i / steps);
+      addSphere(point);
+      if (dots.length >= MAX_DOTS) {
+        stopDraw();
+        say('Sphere limit reached — stroke finished');
+        break;
+      }
+    }
+
+    lastBrushPoint.copy(currentPoint);
+  }
+
+  function updateBrush() {
+    if (!drawing || !trackingReady || !camera) return;
+
+    camera.updateMatrixWorld(true);
+    const direction = forward.clone().applyQuaternion(camera.quaternion).normalize();
+    const brushPoint = camera.position.clone().addScaledVector(direction, activeBrushDistance);
+    addInterpolatedSpheres(brushPoint);
+
+    if (drawing && dotCount > 0 && dotCount % 100 === 0) {
+      say('Drawing — ' + dotCount + ' spheres');
+    }
+  }
+
+  function startDraw(event) {
+    if (event) event.preventDefault();
+    if (!argus || drawing) return;
+    if (!trackingReady) {
+      say('Waiting for visual tracking — move phone slowly');
+      return;
+    }
+
+    // Use the estimated metric scale when available. Otherwise use a
+    // consistent SLAM-unit fallback for this entire stroke.
+    if (metersPerUnit && scaleConfidence > 0.5) {
+      activeBrushDistance = BRUSH_METERS / metersPerUnit;
+      activeDotRadius = DOT_RADIUS_METERS / metersPerUnit;
+      activeSpacing = SPACING_METERS / metersPerUnit;
+      say('Drawing — metric scale estimated');
+    } else {
+      activeBrushDistance = FALLBACK_BRUSH_UNITS;
+      activeDotRadius = FALLBACK_RADIUS_UNITS;
+      activeSpacing = FALLBACK_SPACING_UNITS;
+      say('Drawing — approximate scale; calibration pending');
+    }
+
+    drawing = true;
+    lastBrushPoint = null;
+    drawBtn.classList.add('active');
+    drawBtn.textContent = 'DRAWING…';
+    try {
+      if (event && event.pointerId !== undefined) drawBtn.setPointerCapture(event.pointerId);
+    } catch (_) {}
+  }
+
+  function stopDraw(event) {
+    if (event && event.cancelable) event.preventDefault();
+    if (!drawing) return;
+    drawing = false;
+    lastBrushPoint = null;
+    drawBtn.classList.remove('active');
+    drawBtn.textContent = 'HOLD TO DRAW';
+    say('Stroke saved — ' + dotCount + ' spheres');
+  }
+
+  function clearDrawings() {
+    stopDraw();
+    for (const dot of dots) scene.remove(dot);
+    dots.length = 0;
+    dotCount = 0;
+    lastBrushPoint = null;
+    say('Drawings cleared');
+  }
+
+  async function startExperience() {
+    startBtn.disabled = true;
+    say('Requesting camera and motion access…');
+    loadingEl.textContent = 'Requesting camera access…';
+
+    try {
+      // iOS requires motion permission to be requested from a user gesture.
+      const motionAllowed = await requestMotionPermission();
+      if (motionAllowed) installMotionListener();
+
+      media = await Camera.Initialize({
+        video: {
+          facingMode: 'environment',
+          aspectRatio: 16 / 9,
+          width: { ideal: 1280 }
+        },
+        audio: false
+      });
+
+      video = media.el;
+      video.muted = true;
+      video.playsInline = true;
+      await video.play();
+
+      const width = Math.max(320, Math.round(stage.clientWidth));
+      const height = Math.max(480, Math.round(stage.clientHeight));
+      bgCanvas.width = width;
+      bgCanvas.height = height;
+      const context = bgCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+      const cover = resize2cover(video.videoWidth, video.videoHeight, width, height);
+
+      say('Loading visual tracking engine…');
+      loadingEl.textContent = 'Loading the visual tracking engine. This may take a little while on a phone…';
+      argus = await ArgusAR.Initialize(width, height, 65);
+      scaleEstimator = new IMUScaleEstimator();
+
+      makeThreeScene(width, height);
+      document.body.classList.add('in-ar');
+      hintEl.textContent = 'Hold DRAW and move your phone. Tracking is experimental and may drift.';
+
+      say('Move phone slowly to initialize tracking');
+
+      onFrame(() => {
+        try {
+          if (document.hidden) return true;
+
+          context.clearRect(0, 0, width, height);
+          context.drawImage(
+            video, 0, 0, video.videoWidth, video.videoHeight,
+            cover.x, cover.y, cover.width, cover.height
+          );
+
+          const imageFrame = context.getImageData(0, 0, width, height);
+          const now = performance.now();
+          const pose = argus.findCameraPose(imageFrame, now);
+          frameCount++;
+
+          if (pose) {
+            scaleEstimator.feedPose(now, pose);
+            updateScaleEstimate();
+            updateCameraPose(pose);
+            trackingReady = true;
+
+            if (drawing) updateBrush();
+            else if (metersPerUnit) {
+              say('Tracking ready — scale calibrated (' + Math.round(scaleConfidence * 100) + '%)');
+            } else {
+              say('Tracking ready — move gently to calibrate scale');
+            }
+          } else {
+            trackingReady = false;
+            if (drawing) lastBrushPoint = null;
+            if (frameCount < 90) say('Finding visual features — move slowly');
+            else say('Tracking lost — point at a detailed, well-lit area');
+          }
+        } catch (error) {
+          console.error('AirDraw visual tracking frame error:', error);
+          trackingReady = false;
+          say('Tracking error — see browser console');
+        }
+        return true;
+      }, 30);
+    } catch (error) {
+      console.error('AirDraw V15 startup error:', error);
+      say(error && error.message ? error.message : 'Could not start experience');
+      loadingEl.textContent = 'Could not start: ' + (error && error.message ? error.message : 'unknown error') +
+        '. Check camera permission and internet connection, then reload.';
+      startBtn.disabled = false;
+      if (media && media.el && media.el.srcObject) {
+        media.el.srcObject.getTracks().forEach(track => track.stop());
+      }
+    }
+  }
+
+  startBtn.addEventListener('click', startExperience);
+  drawBtn.addEventListener('pointerdown', startDraw);
+  drawBtn.addEventListener('pointerup', stopDraw);
+  drawBtn.addEventListener('pointercancel', stopDraw);
+  drawBtn.addEventListener('lostpointercapture', stopDraw);
+  drawBtn.addEventListener('contextmenu', event => event.preventDefault());
+  clearBtn.addEventListener('click', clearDrawings);
+  window.addEventListener('pointerup', stopDraw);
+  window.addEventListener('blur', stopDraw);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopDraw();
+  });
+})();
+</script>
+</body>
+</html>
